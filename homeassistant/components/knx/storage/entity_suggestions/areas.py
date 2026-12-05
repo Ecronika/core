@@ -1,13 +1,13 @@
 """Areas for entity suggestions from the building structure of project data."""
 
-from collections import Counter
+from collections import defaultdict
 from collections.abc import Iterator
 from typing import Final, NamedTuple
 
 from xknxproject.models import Space, SpaceType
 
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import area_registry as ar
+from homeassistant.helpers import area_registry as ar, floor_registry as fr
 from homeassistant.helpers.normalized_name_base_registry import normalize_name
 
 from .const import ProjectArea, SuggestedArea
@@ -28,6 +28,8 @@ class _SpaceArea(NamedTuple):
 
     name: str
     floor: str | None
+    # the name of the floor space itself, without the names telling it apart
+    floor_own_name: str | None
 
 
 def _iter_spaces(
@@ -48,19 +50,27 @@ def _unique_names(paths: dict[str, tuple[str, ...]]) -> dict[str, str]:
     Kitchen" and "First floor / Kitchen". Names are compared like the area and
     floor registries do, so "Kitchen" and "kitchen" are told apart too. Names
     the prefixes don't tell apart, eg. of two rooms "Bath" on one floor, are
-    numbered in project order - "Bath" and "Bath (2)".
+    numbered in project order - "Bath" and "Bath (2)" - with only the prefixes
+    needed to tell them apart from other paths.
     """
     depths = dict.fromkeys(paths, 1)
+    normalized = {
+        identifier: tuple(normalize_name(name) for name in path)
+        for identifier, path in paths.items()
+    }
     while True:
         labels = {
             identifier: " / ".join(path[-depths[identifier] :])
             for identifier, path in paths.items()
         }
-        counts = Counter(normalize_name(label) for label in labels.values())
+        # paths that are the same are only told apart by a number
+        paths_by_label: dict[str, set[tuple[str, ...]]] = defaultdict(set)
+        for identifier, label in labels.items():
+            paths_by_label[normalize_name(label)].add(normalized[identifier])
         deeper = [
             identifier
             for identifier, label in labels.items()
-            if counts[normalize_name(label)] > 1
+            if len(paths_by_label[normalize_name(label)]) > 1
             and depths[identifier] < len(paths[identifier])
         ]
         if not deeper:
@@ -74,14 +84,18 @@ def _numbered(labels: dict[str, str]) -> dict[str, str]:
     # a number must not take the name of another space, eg. of a room "Bath (2)"
     reserved = {normalize_name(label) for label in labels.values()}
     used: set[str] = set()
+    # the next number to try for a label, so each label is searched only once
+    next_numbers: dict[str, int] = {}
     numbered: dict[str, str] = {}
     for identifier, label in labels.items():
-        name, number = label, 1
+        number = next_numbers.get(normalize_name(label), 1)
+        name = label if number == 1 else f"{label} ({number})"
         while normalize_name(name) in used or (
             number > 1 and normalize_name(name) in reserved
         ):
             number += 1
             name = f"{label} ({number})"
+        next_numbers[normalize_name(label)] = number + 1
         used.add(normalize_name(name))
         numbered[identifier] = name
     return numbered
@@ -128,7 +142,7 @@ def _area_and_floor_names(locations: dict[str, Space]) -> dict[str, str]:
 def _space_areas(
     spaces: dict[str, Space],
     names: dict[str, str],
-    floor: str | None = None,
+    floor: tuple[str, str] | None = None,
     area: _SpaceArea | None = None,
 ) -> dict[str, _SpaceArea]:
     """Names of the area and floor of each space within a room, by its identifier."""
@@ -137,9 +151,13 @@ def _space_areas(
         identifier = space["identifier"]
         space_floor, space_area = floor, area
         if space["type"] == SpaceType.FLOOR.value:
-            space_floor = names[identifier]
+            space_floor = (names[identifier], space["name"])
         elif space["type"] in AREA_SPACE_TYPES:
-            space_area = _SpaceArea(names[identifier], space_floor)
+            space_area = _SpaceArea(
+                names[identifier],
+                space_floor[0] if space_floor else None,
+                space_floor[1] if space_floor else None,
+            )
         elif space["type"] == SpaceType.DISTRIBUTION_BOARD.value:
             # actuators in a board don't belong to the room the board is in
             space_area = None
@@ -155,12 +173,23 @@ def async_suggested_areas(
 ) -> dict[str, SuggestedArea]:
     """The suggested area of each space within a room, by its identifier."""
     area_registry = ar.async_get(hass)
+    floor_registry = fr.async_get(hass)
     return {
         identifier: SuggestedArea(
             name=space_area.name,
             floor=space_area.floor,
             area_id=area.id
             if (area := area_registry.async_get_area_by_name(space_area.name))
+            else None,
+            # HA floors are matched by the floor's own name - the names telling
+            # floors of the project apart are not used in HA
+            floor_id=floor.floor_id
+            if space_area.floor_own_name
+            and (
+                floor := floor_registry.async_get_floor_by_name(
+                    space_area.floor_own_name
+                )
+            )
             else None,
         )
         for identifier, space_area in _space_areas(
