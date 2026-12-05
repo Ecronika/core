@@ -480,7 +480,11 @@ def test_no_suggestion() -> None:
 
 
 def test_repeated_function_names() -> None:
-    """Test names used by several functions are prefixed with their room name."""
+    """Test names used by several functions are prefixed with their space name.
+
+    Functions in a space with a suggested area keep their name - the area tells
+    them apart.
+    """
     socket = ("4/0/1", "SwitchOnOff")
     project = {
         **TEST_PROJECT,
@@ -510,6 +514,9 @@ def test_repeated_function_names() -> None:
             # outside of any known space: nothing to prefix
             "F-4": _function("Socket", "FT-10", "P-9", socket),
             "F-5": _function("Mirror", "FT-10", "P-6", socket),
+            # directly on a floor: no area tells them apart
+            "F-6": _function("Socket", "FT-10", "P-2", socket),
+            "F-7": _function("Socket", "FT-10", "P-4", socket),
         },
     }
     suggestions = {
@@ -519,11 +526,13 @@ def test_repeated_function_names() -> None:
         function_id: (suggestion["group_name"], suggestion["suggested_name"])
         for function_id, suggestion in suggestions.items()
     } == {
-        "F-1": ("Ground floor / Kitchen", "Ground floor / Kitchen Socket"),
-        "F-2": ("First floor / Kitchen", "First floor / Kitchen Socket"),
-        "F-3": ("Bath", "Bath Socket"),
+        "F-1": ("Ground floor / Kitchen", "Socket"),
+        "F-2": ("First floor / Kitchen", "Socket"),
+        "F-3": ("Bath", "Socket"),
         "F-4": ("", "Socket"),
         "F-5": ("Bath", "Mirror"),
+        "F-6": ("Ground floor", "Ground floor Socket"),
+        "F-7": ("First floor", "First floor Socket"),
     }
 
 
@@ -572,6 +581,7 @@ async def test_ws_get_entity_suggestions(
         "name": "Kitchen",
         "floor": None,
         "area_id": None,
+        "floor_id": None,
     }
     assert ceiling["secondary_info"] == "FT-6"
     assert ceiling["platform_options"] == ["light"]
