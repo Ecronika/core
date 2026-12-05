@@ -149,6 +149,11 @@ def _space_areas(
     return found
 
 
+def area_space_ids(locations: dict[str, Space]) -> set[str]:
+    """Identifiers of the spaces that have a suggested area."""
+    return set(_space_areas(locations, _area_and_floor_names(locations)))
+
+
 @callback
 def async_suggested_areas(
     hass: HomeAssistant, locations: dict[str, Space]
