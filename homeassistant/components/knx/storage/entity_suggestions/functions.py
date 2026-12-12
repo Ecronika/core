@@ -304,8 +304,8 @@ class LinkedObjects:
     state_senders: dict[str, set[str]] = field(default_factory=dict)
     # devices with an object receiving the group address (write flag)
     receivers: dict[str, set[str]] = field(default_factory=dict)
-    # devices with an object sending the group address (its first), transmitting
-    # it or answering reads, receiving it or not
+    # devices with an object sending the group address (its first): transmitting
+    # it, or answering reads without receiving it
     senders: dict[str, set[str]] = field(default_factory=dict)
     # communication objects receiving the group address (write flag)
     receiving_objects: dict[str, set[str]] = field(default_factory=dict)
@@ -337,10 +337,10 @@ def _linked_objects(project: KNXProject) -> LinkedObjects:
             if not flags["communication"]:
                 continue
             # an object sends on its first group address only, by itself or
-            # answering reads
+            # answering reads - a receiving object's replies are its own value
             transmits = index == 0 and flags["transmit"]
             responds = index == 0 and flags["read"]
-            if transmits or responds:
+            if transmits or (responds and not flags["write"]):
                 linked.senders.setdefault(address, set()).add(device)
             if responds:
                 linked.readable_senders.setdefault(address, set()).add(device)
@@ -560,8 +560,13 @@ def _function_roles(
         ):
             roles.addresses[role] = address
 
+    # an address stored with a role of another function type tells nothing of it
     function_addresses = [
-        ref["address"] for ref in function["group_addresses"].values()
+        ref["address"]
+        for ref in function["group_addresses"].values()
+        if not ref["role"]
+        or ref["role"] in point_dpts
+        or _USER_DEFINED_ROLE.fullmatch(ref["role"])
     ]
     measurement_dpts = [
         point_dpts[role] for role in _MEASUREMENT_POINTS & point_dpts.keys()
@@ -599,8 +604,25 @@ def _function_roles(
             )
         )
 
-    # a command stored in ETS: every device receiving it, also one sending it
-    stored_command_receivers = command_receivers(linked.receivers)
+    # a command stored in ETS: every device receiving it, also one answering reads
+    # of it (a setpoint object with all flags set), not a push button toggling it
+    stored_command_receivers = command_receivers(linked.only_receivers) | {
+        device
+        for role, address in roles.addresses.items()
+        if is_command(role)
+        for device in linked.receivers.get(address, set())
+        & linked.readable_senders.get(address, set())
+    }
+    # a state stored in ETS: the devices sending it
+    stored_state_senders = set().union(
+        *(
+            linked.senders.get(address, set())
+            for role, address in roles.addresses.items()
+            if role in targets
+            and not is_command(role)
+            and role not in _MEASUREMENT_POINTS
+        )
+    )
 
     def inputs() -> set[str]:
         """Values another device sends to an actuator receiving them.
@@ -623,16 +645,21 @@ def _function_roles(
             if directions[address] in (_Direction.COMMAND, _Direction.SENT)
             and linked.receivers.get(address, set()) & actuators
             # a sensor: sending it without receiving it (a visualisation does both)
-            and linked.sent_only.get(address, set()) - actuators
+            and linked.sent_only.get(address, set())
+            - actuators
+            - linked.receivers.get(address, set())
             and not linked.receiving_objects.get(address, set()) & command_objects
             and (dpt := dpt_of(address)) is not None
             and any(_fits(dpt, point) for point in measurement_dpts)
         }
 
+    rejected: set[tuple[str, str]] = set()
     # a point taken by one address can leave a single one for another
     while True:
         # a command found tells sensors and directions anew
-        receivers_of_commands = command_receivers(linked.only_receivers)
+        receivers_of_commands = (
+            command_receivers(linked.only_receivers) | stored_command_receivers
+        )
         # a measurement a device receiving a known command receives is its input:
         # sent by a sensor, though it answers reads and shows a state (a room
         # operating device showing the setpoint)
@@ -650,7 +677,7 @@ def _function_roles(
         # its status and command (a visualisation receives the command as well)
         actuators = set().union(*(state_devices[address] for address in state_points))
         if actuators or not sources:
-            actuators |= stored_command_receivers
+            actuators |= stored_command_receivers | stored_state_senders
         if not actuators:
             # else devices receiving an address nothing sends: no status feedback -
             # but not a device answering reads on a status: a gateway's other
@@ -667,11 +694,14 @@ def _function_roles(
                     if _is_status(dpt_of(address))
                 )
             )
-        # the feedback of an actuator known by another state is a state, answering
-        # reads or not - not of a device known by a measurement only (a room
-        # operating device sends a setpoint)
-        feedback_sources = set().union(
-            *(state_devices[address] for address in state_points - measured)
+        # the feedback of an actuator known by another state, a known command or a
+        # stored state is a state, answering reads or not - not of a device known
+        # by a measurement only (a room operating device sends a setpoint)
+        feedback_sources = (
+            set().union(
+                *(state_devices[address] for address in state_points - measured)
+            )
+            | (receivers_of_commands | stored_state_senders) & actuators
         )
         state_devices = {
             address: set()
@@ -681,21 +711,35 @@ def _function_roles(
             for address in function_addresses
         }
         # another device sending a gateway's command, a state or a push button's
-        # command, leaves it open; a readable status stays one
+        # command, or a known actuator sending it at all, leaves it open; a
+        # readable status stays one
         generic = {
             address: direction
-            for address, direction in gateway_directions.items()
             if direction is _Direction.STATE
             or not (
                 state_devices.get(address)
                 or linked.sent_only.get(address, set()) - sources
+                or linked.senders.get(address, set()) & actuators - sources
             )
+            else _Direction.AMBIGUOUS
+            for address, direction in gateway_directions.items()
         }
         directions = {
             address: generic.get(address)
             or _direction(address, state_devices, actuators, linked)
             for address in without_role
         }
+        # a command inferred before the actuators were known can turn out a state
+        if stale := {
+            role
+            for role in roles.inferred
+            if is_command(role)
+            and directions[roles.addresses[role]]
+            not in (_Direction.COMMAND, _Direction.UNKNOWN)
+        }:
+            rejected.update((role, roles.addresses.pop(role)) for role in stale)
+            roles.inferred -= stale
+            continue
         free = [role for role in point_dpts if role not in roles.addresses]
         measurements = inputs()
         fitting: dict[str, list[str]] = {}
@@ -708,7 +752,8 @@ def _function_roles(
             fitting[address] = [
                 role
                 for role in free
-                if _fits_role(dpt, point_dpts[role], is_command(role))
+                if (role, address) not in rejected
+                and _fits_role(dpt, point_dpts[role], is_command(role))
                 and (
                     # a measurement from a sensor, no command
                     role in _MEASUREMENT_POINTS
